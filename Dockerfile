@@ -4,10 +4,15 @@ FROM python:3.11-slim
 # Set environment variables
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PORT=7860
+    PORT=7860 \
+    HOME=/home/user \
+    HF_HOME=/home/user/.cache/huggingface
+
+# Create a non-root user with UID 1000
+RUN useradd -m -u 1000 user
 
 # Set working directory
-WORKDIR /app
+WORKDIR /home/user/app
 
 # Install minimal system dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -21,20 +26,22 @@ COPY requirements.txt .
 # Install Python packages
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Pre-download and cache Hugging Face sentence-transformer model weights for instant container startup
+# Create /data and set up caching directory with proper user permissions
+RUN mkdir -p /data /home/user/.cache/huggingface && chown -R user:user /data /home/user
+
+# Switch to the non-root user
+USER user
+
+# Pre-download and cache Hugging Face sentence-transformer model weights.
+# We run this as user 'user' so the cache files are owned by user 1000.
 RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2')"
 
-# Copy the rest of the application files
-COPY . .
+# Copy the rest of the application files with user ownership
+COPY --chown=user:user . .
 
-# ---------------------------------------------------------------
-# Persistent user storage — /data survives container restarts on
-# Hugging Face Docker Spaces. Create the directory and copy the
-# seed users.json so it's available on first boot.
-# Note: if /data is already populated from a previous run,
-# the app's startup logic will NOT overwrite it.
-# ---------------------------------------------------------------
-RUN mkdir -p /data && cp users.json /data/users.json
+# Seed users.json to /data. (In case persistent storage isn't mounted yet or is empty)
+# Since we are user 'user', we can write to /data because we chowned it earlier.
+RUN cp users.json /data/users.json
 
 # Expose the application port
 EXPOSE 7860

@@ -117,7 +117,8 @@ login_manager.login_message_category = 'info'
 # ---------------------------------------------------------------
 _HF_TOKEN  = os.environ.get('HF_TOKEN', '')
 _DATASET_ID = os.environ.get('DATASET_ID', '')   # e.g. "udityanarayan/aiopharmacy-data"
-_DATA_DIR  = '/data' if os.path.isdir('/data') else '.'
+# Use /data if it exists and is writable, otherwise fall back to local directory
+_DATA_DIR  = '/data' if os.path.isdir('/data') and os.access('/data', os.W_OK) else '.'
 USERS_FILE = os.path.join(_DATA_DIR, 'users.json')
 
 # Debounce: track last dataset push to avoid flooding API on search-history writes
@@ -611,10 +612,69 @@ def medicines_page():
         
     return render_template('medicines.html', grouped_medicines=grouped_medicines)
 
-@app.route('/contact')
+@app.route('/contact', methods=['GET', 'POST'])
 @login_required
 def contact_page():
     return render_template('contact.html')
+
+@app.route('/api/contact', methods=['POST'])
+@login_required
+def send_contact_message():
+    """
+    Send a contact form message via SMTP.
+    Uses Gmail App Password (MAIL_PASSWORD env var) — does NOT use OAuth,
+    so it never expires and does not require periodic reconnection.
+    """
+    import smtplib
+    from email.mime.text import MIMEText
+    from email.mime.multipart import MIMEMultipart
+
+    data = request.json or {}
+    sender_name    = data.get('name', '').strip()
+    sender_email   = data.get('email', '').strip()
+    message_body   = data.get('message', '').strip()
+
+    if not sender_name or not sender_email or not message_body:
+        return jsonify({'error': 'All fields are required.'}), 400
+
+    # Credentials loaded from env (set as HF Space Secrets)
+    mail_user     = os.environ.get('MAIL_USER', '')      # e.g. udityamerit@gmail.com
+    mail_password = os.environ.get('MAIL_PASSWORD', '')  # Gmail App Password (16 chars)
+
+    if not mail_user or not mail_password:
+        # Graceful degradation: log the message server-side if email is not configured
+        print(f'[Contact Form] From: {sender_name} <{sender_email}>\n{message_body}')
+        return jsonify({'success': True, 'note': 'Message received (email relay not configured).'}), 200
+
+    try:
+        msg = MIMEMultipart('alternative')
+        msg['Subject'] = f'[AIOPharmacy] New message from {sender_name}'
+        msg['From']    = mail_user
+        msg['To']      = mail_user   # send to yourself
+        msg['Reply-To'] = sender_email
+
+        html_body = f"""
+        <html><body style="font-family:Arial,sans-serif;color:#222;">
+          <h2 style="color:#0ea5e9;">New Contact Form Submission — AIOPharmacy</h2>
+          <table cellpadding="8" style="border-collapse:collapse;">
+            <tr><td><strong>Name</strong></td><td>{sender_name}</td></tr>
+            <tr><td><strong>Email</strong></td><td>{sender_email}</td></tr>
+          </table>
+          <h3 style="margin-top:20px;">Message</h3>
+          <p style="background:#f0f9ff;padding:16px;border-radius:8px;">{message_body.replace(chr(10), '<br>')}</p>
+        </body></html>
+        """
+        msg.attach(MIMEText(html_body, 'html'))
+
+        with smtplib.SMTP_SSL('smtp.gmail.com', 465) as server:
+            server.login(mail_user, mail_password)
+            server.sendmail(mail_user, mail_user, msg.as_string())
+
+        return jsonify({'success': True}), 200
+
+    except Exception as e:
+        print(f'[Contact Form] SMTP error: {e}')
+        return jsonify({'error': f'Failed to send message: {str(e)}'}), 500
 
 @app.route('/dashboard', methods=['GET', 'POST'])
 @login_required

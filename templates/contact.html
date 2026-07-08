@@ -4,54 +4,71 @@
 {% block content %}
     <section class="hero">
         <h1>Contact Us</h1>
+        <p style="color: var(--text-secondary); margin-top: 8px;">Have a question or feedback? We'd love to hear from you.</p>
     </section>
 
-    <div class="container">
-        <form id="contact-form" class="contact-form">
-            <input type="text" name="name" placeholder="Your Name" required>
-            <input type="email" name="email" placeholder="Your Email" required>
-            <textarea name="message" placeholder="Your Message" rows="6" required></textarea>
-            <button type="submit">Send Message</button>
+    <div class="container" style="max-width: 640px; margin: 0 auto; padding: 40px 20px;">
+        <form id="contact-form" class="contact-form" novalidate>
+            <div id="form-success" style="display:none; background: rgba(16,185,129,0.15); border: 1px solid #10b981; border-radius: 12px; padding: 18px 22px; margin-bottom: 20px; color: #10b981; font-weight: 600; text-align: center;">
+                ✅ Message sent successfully! We'll get back to you soon.
+            </div>
+
+            <input type="text"   id="contact-name"    name="name"    placeholder="Your Name"    required autocomplete="name">
+            <input type="email"  id="contact-email"   name="email"   placeholder="Your Email"   required autocomplete="email">
+            <textarea id="contact-message" name="message" placeholder="Your Message" rows="6" required></textarea>
+
+            <button type="submit" id="contact-submit">Send Message</button>
+
+            <p id="status-message" style="text-align:center; margin-top:14px; font-size:0.9rem;"></p>
         </form>
-        <p id="status-message" style="text-align: center; margin-top: 15px;"></p>
     </div>
 {% endblock %}
 
 {% block scripts %}
-<script type="text/javascript"
-        src="https://cdn.jsdelivr.net/npm/@emailjs/browser@3/dist/email.min.js"></script>
+<script>
+document.getElementById('contact-form').addEventListener('submit', async function(e) {
+    e.preventDefault();
 
-<script type="text/javascript">
-    // Initialize EmailJS with your User ID
-    (function(){
-        emailjs.init("o-kcIIAOz9XaFZvjb"); // <-- PASTE YOUR USER ID HERE
-    })();
+    const name    = document.getElementById('contact-name').value.trim();
+    const email   = document.getElementById('contact-email').value.trim();
+    const message = document.getElementById('contact-message').value.trim();
+    const btn     = document.getElementById('contact-submit');
+    const status  = document.getElementById('status-message');
+    const success = document.getElementById('form-success');
 
-    document.getElementById('contact-form').addEventListener('submit', function(event) {
-        event.preventDefault(); // Prevent the default form submission
+    if (!name || !email || !message) {
+        status.textContent = 'Please fill in all fields.';
+        status.style.color = '#f87171';
+        return;
+    }
 
-        const form = this;
-        const statusMessage = document.getElementById('status-message');
-        const submitButton = form.querySelector('button');
+    btn.textContent = 'Sending…';
+    btn.disabled = true;
+    status.textContent = '';
+    success.style.display = 'none';
 
-        // Change button text to show it's working
-        submitButton.textContent = 'Sending...';
+    try {
+        const res = await fetch('/api/contact', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name, email, message })
+        });
+        const data = await res.json();
 
-        // These IDs from the previous steps
-        const serviceID = 'service_egbq3hb'; // <-- PASTE YOUR SERVICE ID HERE
-        const templateID = 'template_udp9xym'; // <-- PASTE YOUR TEMPLATE ID HERE
-
-        emailjs.sendForm(serviceID, templateID, form)
-            .then(() => {
-                statusMessage.textContent = 'Message sent successfully!';
-                statusMessage.style.color = 'green';
-                submitButton.textContent = 'Send Message';
-                form.reset();
-            }, (err) => {
-                statusMessage.textContent = 'Failed to send message. Error: ' + JSON.stringify(err);
-                statusMessage.style.color = 'red';
-                submitButton.textContent = 'Send Message';
-            });
-    });
+        if (res.ok && data.success) {
+            success.style.display = 'block';
+            this.reset();
+        } else {
+            status.textContent = data.error || 'Failed to send message. Please try again.';
+            status.style.color = '#f87171';
+        }
+    } catch (err) {
+        status.textContent = 'Network error. Please check your connection and try again.';
+        status.style.color = '#f87171';
+    } finally {
+        btn.textContent = 'Send Message';
+        btn.disabled = false;
+    }
+});
 </script>
 {% endblock %}
