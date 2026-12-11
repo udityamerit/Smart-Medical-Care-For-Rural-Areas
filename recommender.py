@@ -9,6 +9,7 @@ import difflib
 import hashlib
 import os
 import re
+from html import escape
 
 import nh3
 import pandas as pd
@@ -35,6 +36,10 @@ SUB_COLS = ['substitute0', 'substitute1', 'substitute2', 'substitute3', 'substit
 MIN_SIMILARITY = 0.50
 STRONG_SIMILARITY = 0.65
 
+# Used when OPENROUTER_API_KEY is set; OPENROUTER_MODEL picks a different model.
+OPENROUTER_URL = "https://openrouter.ai/api/v1"
+OPENROUTER_MODEL = "anthropic/claude-sonnet-5.5"
+
 # Filler found in almost every description; it carries no meaning for search.
 _BOILERPLATE = ("It affects various body parts.", "Consult a doctor for usage instructions.")
 # Words that appear in thousands of product names and must not count as a name search.
@@ -50,6 +55,37 @@ def sanitize_html(raw):
     """LLM output is untrusted: keep basic formatting tags, drop everything else."""
     text = re.sub(r"^\s*```(?:html)?|```\s*$", "", raw or "")
     return nh3.clean(text, tags=_ALLOWED_TAGS, attributes={"div": {"class"}})
+
+
+def _chat_model(temperature):
+    """
+    The OpenRouter model when its key is set, otherwise Gemini. If OpenRouter fails
+    (no credit, outage) and a Gemini key exists, Gemini answers instead.
+    """
+    def gemini():
+        return ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=temperature)
+
+    key = os.getenv("OPENROUTER_API_KEY")
+    if not key:
+        return gemini()
+    from langchain_openai import ChatOpenAI
+    # No temperature: several of the stronger models do not accept it.
+    model = ChatOpenAI(
+        model=os.getenv("OPENROUTER_MODEL") or OPENROUTER_MODEL,
+        api_key=key, base_url=OPENROUTER_URL,
+        max_tokens=1500, timeout=45, max_retries=1,
+        # Short answers on a page the user is waiting for: keep reasoning light.
+        extra_body={"reasoning": {"effort": "low"}},
+    )
+    if not os.getenv("GOOGLE_API_KEY"):
+        return model
+
+    def report(run):
+        # A silent fallback would hide an empty OpenRouter balance.
+        reason = (run.error or "unknown error").splitlines()[0][:200]
+        print(f"OpenRouter failed, using Gemini instead: {reason}")
+
+    return model.with_listeners(on_error=report).with_fallbacks([gemini()])
 
 
 def _normalize(text):
@@ -239,12 +275,43 @@ def search_medicines(query, df, vector_store, limit=10):
     return pd.DataFrame()
 
 
+# The dataset has no ingredient column, so anything the model says about what a brand
+# contains is a guess that nobody can check.
+_NO_GUESSING = (
+    "You are NOT given any product's ingredients. Never state or guess the active ingredient, "
+    "drug class or mechanism from a brand name, even if you think you recognise it. Only when "
+    "a generic ingredient name is written out in the product name may you discuss that ingredient."
+)
+
+_ANALYSIS_PROMPT = (
+    "You write the overview for a medicine lookup app. Explain the user's search and the "
+    "candidate medicines, which come with the uses the app lists for them. Follow these rules:\n"
+    f"1. {_NO_GUESSING}\n"
+    "2. Keep your tone empathetic, professional and clear.\n"
+    "3. Briefly say what the query indicates, such as a symptom or a product name.\n"
+    "4. Compare the candidates using only their listed uses and age group. If a candidate is "
+    "listed for something more serious than the user asked about (for example severe pain when "
+    "they asked about fever), say so and tell them not to take it without a doctor.\n"
+    "5. Do not suggest medicines that are not candidates and do not give a dose.\n"
+    "6. List key precautions and when to seek immediate medical attention.\n"
+    "7. End with exactly this HTML:\n"
+    "   <div class='medical-disclaimer'><strong>Disclaimer:</strong> This is an AI-generated analysis. "
+    "Consult a qualified medical practitioner before taking any medication.</div>\n"
+    "Format the response with simple HTML tags (<p>, <strong>, <ul>, <li>)."
+)
+
+_ANALYSIS_NOTICE = (
+    "<p><strong>This app's data does not record what these medicines contain.</strong> "
+    "Check the ingredients on the pack and ask a pharmacist or doctor before taking any of them.</p>"
+)
+
+
 def generate_ai_explanation(query, recommended_meds):
     """
-    Generates a structured medical overview explaining the recommendations using Gemini.
+    Generates a structured medical overview explaining the recommendations.
     """
     try:
-        llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0.2)
+        llm = _chat_model(0.2)
 
         # Format candidate medicines for the prompt
         meds_context = ""
@@ -252,27 +319,63 @@ def generate_ai_explanation(query, recommended_meds):
             meds_context += f"{i+1}. Name: {med['name']}\n   Indications: {med['reason']}\n   Description: {med['description']}\n   Age Group: {med['age_group']}\n\n"
 
         prompt = ChatPromptTemplate.from_messages([
-            ("system", (
-                "You are an expert AI Clinical Pharmacist. Your task is to analyze the user's health query or medicine search "
-                "and explain the recommended medicines. Follow these guidelines:\n"
-                "1. Keep your tone empathetic, professional, and clear.\n"
-                "2. Provide a brief overview of what the query indicates (e.g. identify if it is a symptom like 'fever' or a drug like 'paracetamol').\n"
-                "3. Review the provided candidate medicines and explain which ones are the best matches for the symptoms/query and why.\n"
-                "4. List key safety warnings, precautions, and when to seek immediate medical attention.\n"
-                "5. Always include a prominent standard medical disclaimer at the very end of your response. Use exactly this HTML markup:\n"
-                "   <div class='medical-disclaimer'><strong>Disclaimer:</strong> This is an AI-generated analysis. "
-                "Consult a qualified medical practitioner before taking any medication.</div>\n"
-                "Format the rest of the response using clean, semantic HTML tags (e.g., <p>, <strong>, <ul>, <li>) suitable for rendering directly in a web dashboard."
-            )),
+            ("system", _ANALYSIS_PROMPT),
             ("user", "User Search Query: {query}\n\nCandidate Medicines:\n{meds_context}")
         ])
 
         chain = prompt | llm | StrOutputParser()
         response = chain.invoke({"query": query, "meds_context": meds_context})
-        return sanitize_html(response)
+        return _ANALYSIS_NOTICE + sanitize_html(response)
     except Exception as e:
         print(f"Error generating AI explanation: {e}")
         return "<p>AI doctor analysis is currently unavailable. Please consult your physician.</p>"
+
+
+_SAFETY_PROMPT = (
+    "You write safety notes for a medicine lookup app. You are given a product name, the uses "
+    "the app lists for it and an age group.\n"
+    f"1. {_NO_GUESSING}\n"
+    "2. Otherwise give general precautions for someone considering a medicine for the listed "
+    "uses: who should ask a doctor first, what to tell the pharmacist, and warning signs that "
+    "need urgent care. Do not describe side effects as belonging to this product.\n"
+    "3. Do not suggest other medicines and do not give a dose.\n"
+    "4. Provide 3-5 short bullet points, with key risk terms in <strong> tags.\n"
+    "5. End with a one-line disclaimer to consult a medical practitioner.\n"
+    "Use only simple HTML tags (<p>, <strong>, <ul>, <li>)."
+)
+
+
+def generate_safety_info(medicine_name, df):
+    """
+    Safety notes for the pop-up. The dataset records uses but not ingredients, so the
+    notice saying so is written here rather than left to the model.
+    """
+    rows = df[df['name_norm'] == _normalize(medicine_name)]
+    if rows.empty:
+        return ("<p>This medicine is not in the app's data, so no safety notes can be shown. "
+                "Ask a pharmacist or doctor.</p>")
+
+    name = rows.iloc[0]['name']
+    uses = "; ".join(r for r in rows['reason'].unique() if r) or "not recorded"
+    age_group = rows.iloc[0]['age_group'] or "not recorded"
+    notice = (
+        f"<p><strong>This app's data does not record what {escape(name)} contains.</strong> "
+        f"It lists it for: {escape(uses)}. Check the ingredients on the pack and ask a "
+        "pharmacist or doctor before taking it.</p>"
+    )
+
+    try:
+        llm = _chat_model(0.1)
+        prompt = ChatPromptTemplate.from_messages([
+            ("system", _SAFETY_PROMPT),
+            ("user", "Product name: {name}\nListed uses: {uses}\nAge group: {age_group}"),
+        ])
+        chain = prompt | llm | StrOutputParser()
+        details = chain.invoke({"name": name, "uses": uses, "age_group": age_group})
+        return notice + sanitize_html(details)
+    except Exception as e:
+        print(f"Error generating safety info: {e}")
+        return notice + "<p>Further safety notes are unavailable right now.</p>"
 
 
 def get_recommendations(query, df, embeddings, vector_store):

@@ -20,7 +20,7 @@ from flask import Flask, render_template, request, redirect, url_for, flash, jso
 from werkzeug.security import generate_password_hash, check_password_hash
 from flask_cors import CORS
 from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
-from recommender import load_model_components, get_recommendations, get_substitutes, get_contextual_recommendations, get_previous_search_recommendations, sanitize_html
+from recommender import load_model_components, get_recommendations, get_substitutes, get_contextual_recommendations, get_previous_search_recommendations, generate_safety_info
 from user_store import UserStore, HFDatasetRemote
 import pandas as pd
 import plotly.express as px
@@ -558,41 +558,21 @@ def find_pharmacies():
 
 @app.route('/api/medicine-info', methods=['POST'])
 def get_medicine_info():
+    # Each call costs AI credit. Answered as JSON, not with @login_required's
+    # redirect, so the pop-up on the public sample page can show the message.
+    if not current_user.is_authenticated:
+        return jsonify({"error": "Please sign in to see safety information."}), 401
+
     data = request.json
     medicine_name = data.get('medicine_name', '').strip()
     
     if not medicine_name:
         return jsonify({"error": "Medicine name is required"}), 400
         
-    try:
-        from langchain_google_genai import ChatGoogleGenerativeAI
-        from langchain_core.prompts import ChatPromptTemplate
-        from langchain_core.output_parsers import StrOutputParser
+    if df is None:
+        return jsonify({"error": "Medicine data is not available right now."}), 503
 
-        llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0.1)
-        
-        prompt = ChatPromptTemplate.from_messages([
-            ("system", (
-                "You are an expert clinical pharmacist. Provide important safety warnings, side effects, "
-                "and precautions for the medicine requested. Follow these constraints:\n"
-                "1. Strictly only discuss safety warnings, side effects, precautions, and warning signs for this specific medicine.\n"
-                "2. Provide 3-5 clear, bulleted points.\n"
-                "3. Highlight key risk terms like 'side effects', 'warnings', 'allergic reactions', 'cautions', 'avoid', 'severe', 'fatal' "
-                "using standard bold tags (`<strong>`).\n"
-                "4. Always include a disclaimer at the end to consult a medical practitioner.\n"
-                "Format the response using clean, simple HTML tags (e.g., <p>, <strong>, <ul>, <li>) so it renders nicely in a modal."
-            )),
-            ("user", "Medicine Name: {medicine_name}")
-        ])
-        
-        chain = prompt | llm | StrOutputParser()
-        info_html = chain.invoke({"medicine_name": medicine_name})
-        
-        return jsonify({"info": sanitize_html(info_html)})
-        
-    except Exception as e:
-        print(f"Error fetching medicine info: {e}")
-        return jsonify({"error": "Failed to retrieve safety information. Please try again later."}), 500
+    return jsonify({"info": generate_safety_info(medicine_name, df)})
 
 
 if __name__ == '__main__':

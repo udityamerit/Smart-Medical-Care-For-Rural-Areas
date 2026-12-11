@@ -16,6 +16,7 @@ python-dotenv
 langchain
 langchain-community
 langchain-google-genai
+langchain-openai
 beautifulsoup4
 nh3
 huggingface_hub

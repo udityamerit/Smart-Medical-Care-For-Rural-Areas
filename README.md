@@ -468,7 +468,9 @@ Set these as environment variables (a local `.env` file, or Space Secrets):
 | Variable | Purpose |
 | --- | --- |
 | `SECRET_KEY` | Signs login cookies. Required to stay logged in across restarts. |
-| `GEMINI_API_KEY` | AI explanations and safety information. |
+| `OPENROUTER_API_KEY` | AI explanations and safety information through [OpenRouter](https://openrouter.ai). Used instead of Gemini when set. Set a credit limit on the key: anyone who registers an account can make AI requests. |
+| `OPENROUTER_MODEL` | Optional OpenRouter model id. Default `anthropic/claude-sonnet-5.5`. |
+| `GEMINI_API_KEY` | AI explanations and safety information when no OpenRouter key is set. |
 | `HF_TOKEN`, `DATASET_ID` | Optional. Persist accounts to a **private** HF Dataset. Sync is refused if the dataset is public. |
 
 Generate a secret key with:

@@ -1336,6 +1336,17 @@ button:hover {
     animation: heartbeat 3s ease-in-out infinite;
 }
 
+/* Keep each nav link on one line on laptop-width screens */
+.nav-links a {
+    white-space: nowrap;
+}
+
+@media screen and (min-width: 1025px) and (max-width: 1350px) {
+    .nav-links { gap: 18px; padding: 0 18px; }
+    .nav-links a { font-size: 15px; }
+    .user-actions { gap: 12px; }
+}
+
 /* AI Explanation Disclaimer - High Contrast in Dark Mode */
 .medical-disclaimer {
     margin-top: 20px !important;
