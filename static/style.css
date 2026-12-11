@@ -1365,3 +1365,102 @@ button:hover {
 .medical-disclaimer span {
     color: #fbe5c8 !important;
 }
+/* Search-bar suggestions (static/suggest.js) */
+.suggest-host {
+    position: relative;
+}
+
+.suggest-list {
+    position: absolute;
+    z-index: 60;
+    box-sizing: border-box;
+    max-height: min(440px, 60vh);
+    margin: 0;
+    padding: 6px;
+    overflow-y: auto;
+    list-style: none;
+    text-align: left;
+    background: #0f2236;
+    border: 1px solid rgba(0, 170, 255, 0.35);
+    border-radius: 10px;
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.5);
+}
+
+.suggest-list[hidden] {
+    display: none;
+}
+
+.suggest-note {
+    padding: 8px 12px 4px;
+    color: var(--text-secondary);
+    font-size: 0.85rem;
+}
+
+.suggest-note strong {
+    color: #ffd27f;
+}
+
+.suggest-sep {
+    height: 1px;
+    margin: 6px 8px;
+    background: var(--border-color);
+}
+
+.suggest-item {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: 6px;
+    color: var(--text-primary);
+    font-size: 0.95rem;
+    cursor: pointer;
+}
+
+.suggest-item i {
+    flex: none;
+    width: 18px;
+    text-align: center;
+    color: var(--accent-color);
+}
+
+.suggest-item.is-fix i {
+    color: #ffd27f;
+}
+
+.suggest-item:hover,
+.suggest-item.is-active {
+    background: rgba(0, 170, 255, 0.15);
+}
+
+.suggest-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+.suggest-text.is-name {
+    text-transform: capitalize;
+}
+
+.suggest-text mark {
+    background: none;
+    color: #7fd4ff;
+    font-weight: 600;
+}
+
+.suggest-kind {
+    flex: none;
+    color: var(--text-secondary);
+    font-size: 0.7rem;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+}
+
+@media screen and (max-width: 480px) {
+    .suggest-kind {
+        display: none;
+    }
+}

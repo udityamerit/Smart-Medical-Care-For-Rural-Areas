@@ -20,7 +20,7 @@ from flask import Flask, render_template, request, redirect, url_for, flash, jso
 from werkzeug.security import generate_password_hash, check_password_hash
 from flask_cors import CORS
 from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
-from recommender import load_model_components, get_recommendations, get_substitutes, get_contextual_recommendations, get_previous_search_recommendations, generate_safety_info
+from recommender import load_model_components, get_recommendations, get_substitutes, get_contextual_recommendations, get_previous_search_recommendations, generate_safety_info, suggest
 from user_store import UserStore, HFDatasetRemote
 import pandas as pd
 import plotly.express as px
@@ -555,6 +555,15 @@ def find_pharmacies():
 
     sorted_pharmacies = sorted(pharmacies_with_distance, key=lambda p: p['distance_km'])
     return jsonify(sorted_pharmacies)
+
+@app.route('/api/suggest')
+def suggest_api():
+    """Suggestions and spelling fixes for the search bar, called as the user types."""
+    if not current_user.is_authenticated:
+        return jsonify({"error": "Please sign in to search."}), 401
+    if df is None:
+        return jsonify({"corrected": None, "suggestions": []})
+    return jsonify(suggest(request.args.get('q', '')[:100]))
 
 @app.route('/api/medicine-info', methods=['POST'])
 def get_medicine_info():

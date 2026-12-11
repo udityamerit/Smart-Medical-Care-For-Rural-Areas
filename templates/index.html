@@ -231,7 +231,7 @@
 
 <form id="search-form" action="/recommender" method="post">
     <input type="text" name="query" placeholder="e.g., 'headache' or 'Crocin'" value="{{ query if query else '' }}"
-        required>
+        required aria-label="Medicine name or symptom" data-suggest="{{ url_for('suggest_api') }}">
 
     <button type="button" id="mic-btn"
         style="padding: 10px; background: none; border: none; cursor: pointer; font-size: 1.2em;">

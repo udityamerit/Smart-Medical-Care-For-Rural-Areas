@@ -133,10 +133,69 @@ class NameSearchTests(unittest.TestCase):
             self.assertTrue(self.search(query).empty, query)
 
 
+class SuggestTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        rows = [('Crocin 650 Tablet', 'Fever'), ('Dolo 650 Tablet', 'Fever'),
+                ('Dolo 500 Tablet', 'Fever, Pain relief'), ('Dolokind Plus Tablet', 'Pain relief'),
+                ('Augmentin 625 Duo Tablet', 'Bacterial infections'),
+                ('Acme Omeprazole 20 Capsule', 'Acidity'), ('Zeta Omeprazole 40 Capsule', 'Acidity'),
+                ('Rx Omeprazole Kit', 'Acidity'),
+                ('Odd Syrup', 'And do not stop using it unless you are advised otherwise. Common cold')]
+        df = pd.DataFrame([{'name': n, 'reason': r, 'description': f'Used for {r}.', 'age_group': 'adult'}
+                           for n, r in rows])
+        df['name_norm'] = df['name'].str.lower()
+        recommender._catalog.update(recommender.build_catalog(df))
+
+    def texts(self, query):
+        return [s['text'] for s in recommender.suggest(query)['suggestions']]
+
+    def test_brand_names_complete_as_you_type(self):
+        self.assertEqual(self.texts('dolo'), ['Dolo 500 Tablet', 'Dolo 650 Tablet', 'Dolokind Plus Tablet'])
+        self.assertEqual(self.texts('dolo 6'), ['Dolo 650 Tablet'])
+
+    def test_conditions_come_before_medicines(self):
+        result = recommender.suggest('fe')['suggestions']
+        self.assertEqual(result[0], {'text': 'Fever', 'kind': 'condition', 'corrected': False})
+
+    def test_misspelt_condition_is_corrected(self):
+        result = recommender.suggest('fevr')
+        self.assertEqual(result['corrected'], 'fever')
+        self.assertEqual(result['suggestions'][0], {'text': 'Fever', 'kind': 'condition', 'corrected': True})
+
+    def test_misspelt_brand_is_corrected(self):
+        self.assertEqual(recommender.suggest('augmantin')['corrected'], 'augmentin')
+        self.assertIn('Augmentin 625 Duo Tablet', self.texts('augmantin'))
+
+    def test_earlier_words_are_corrected_too(self):
+        self.assertEqual(recommender.correct_spelling('pian relief'), 'pain relief')
+
+    def test_correct_or_unfinished_words_are_left_alone(self):
+        for query in ('dolo', 'augme', 'fever', 'pain relief', 'dolo 650'):
+            self.assertIsNone(recommender.correct_spelling(query), query)
+
+    def test_generic_inside_names_is_offered_as_a_word(self):
+        self.assertEqual(recommender.suggest('omepra')['suggestions'][0],
+                         {'text': 'omeprazole', 'kind': 'term', 'corrected': False})
+
+    def test_sentences_in_the_uses_column_are_not_offered(self):
+        self.assertNotIn('Common cold', ' '.join(recommender._catalog['suggest']['conditions'].values()))
+        self.assertEqual(self.texts('and do'), [])
+
+    def test_short_or_unknown_input_gives_nothing(self):
+        for query in ('', 'd', '   ', 'zzzzqx', '<script>'):
+            self.assertEqual(recommender.suggest(query)['suggestions'], [], query)
+
+    def test_limit_is_respected(self):
+        self.assertLessEqual(len(recommender.suggest('o', limit=2)['suggestions']), 2)
+        self.assertEqual(len(recommender.suggest('dolo', limit=2)['suggestions']), 2)
+
+
 class SafetyInfoTests(unittest.TestCase):
     def setUp(self):
         self.df = pd.DataFrame([{'name': 'Asque Tablet', 'name_norm': 'asque tablet',
-                                 'reason': 'Fever, Severe acute pain', 'age_group': 'adult'}])
+                                 'reason': 'Fever, Severe acute pain', 'age_group': 'adult',
+                                 'description': 'Used for Fever.'}])
         self.prompts = []
 
         def fake_llm(**_):
@@ -173,6 +232,31 @@ class SafetyInfoTests(unittest.TestCase):
         self.assertIn('Never state or guess the active ingredient', self.prompts[0])
         self.assertIn('does not record what these medicines contain', html)
         self.assertNotIn('<script', html)
+
+    AUGMENTIN = {'name': 'augmentin 625 duo tablet', 'name_norm': 'augmentin 625 duo tablet',
+                 'reason': 'Bacterial infections', 'age_group': 'adult',
+                 'description': 'Used for bacterial infections. Its a combination of Amoxycillin '
+                                'and Clavulanic Acid stops bacterial growth. Take with a meal.'}
+    QUOTE = 'Its a combination of Amoxycillin and Clavulanic Acid stops bacterial growth.'
+
+    def test_recorded_contents_are_quoted_in_the_pop_up_and_given_to_the_model(self):
+        html = recommender.generate_safety_info(self.AUGMENTIN['name'], pd.DataFrame([self.AUGMENTIN]))
+        self.assertIn(self.QUOTE, html)
+        self.assertIn('no verified ingredient list', html)
+        self.assertNotIn('does not record', html)
+        self.assertIn(self.QUOTE, self.prompts[0])
+        self.assertNotIn('Take with a meal', html)
+
+    def test_recorded_contents_are_quoted_above_the_search_overview(self):
+        other = {'name': 'Asque Tablet', 'reason': 'Fever', 'description': 'Used for Fever.', 'age_group': 'adult'}
+        html = recommender.generate_ai_explanation('infection', [other, self.AUGMENTIN])
+        self.assertIn('description of augmentin 625 duo tablet says', html)
+        self.assertIn(self.QUOTE, html)
+        self.assertNotIn('does not record', html)
+
+    def test_combination_without_named_contents_is_not_quoted(self):
+        text = '$name is a combination medicine that relieves symptoms of the common cold.'
+        self.assertEqual(recommender._recorded_composition(text), '')
 
     def test_openrouter_is_used_when_its_key_is_set(self):
         os.environ['OPENROUTER_API_KEY'] = 'test-key'

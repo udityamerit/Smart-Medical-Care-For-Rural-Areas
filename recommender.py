@@ -5,10 +5,14 @@ The dataset has ~248k brand rows but only ~1.1k distinct (reason, description)
 "profiles". The vector index holds one entry per profile, so it covers every
 medicine and still builds in seconds. Brand-name queries are matched on the name.
 """
+import bisect
 import difflib
 import hashlib
+import heapq
+import itertools
 import os
 import re
+from collections import Counter
 from html import escape
 
 import nh3
@@ -131,6 +135,7 @@ def build_catalog(df):
         "profiles": profiles,
         "condition_words": set(_normalize(' '.join(df['reason'].unique())).split()),
         "first_words": first_words,
+        "suggest": build_suggest_index(df),
     }
 
 
@@ -275,13 +280,281 @@ def search_medicines(query, df, vector_store, limit=10):
     return pd.DataFrame()
 
 
+# ---------------------------------------------------------------
+# Search-bar suggestions and spelling correction
+# ---------------------------------------------------------------
+SUGGEST_LIMIT = 8
+_SPELL_CUTOFF = 0.8
+# A partly typed word is only "corrected" when the fix is this many times more common
+# than everything the typed letters could still turn into.
+_SPELL_DOMINANCE = 20
+_AFTER_ALL = '\x7f'   # sorts after every character _normalize keeps
+
+
+def _prefix_slice(keys, prefix):
+    """keys[lo:hi] are the entries of the sorted list `keys` that start with `prefix`."""
+    return bisect.bisect_left(keys, prefix), bisect.bisect_left(keys, prefix + _AFTER_ALL)
+
+
+def build_suggest_index(df):
+    """Sorted names and conditions for prefix lookup, and word counts for spelling correction."""
+    names = (df.loc[df['name_norm'] != '', ['name_norm', 'name']]
+             .drop_duplicates('name_norm').sort_values('name_norm'))
+
+    conditions, condition_rows = {}, Counter()   # normalized -> label, -> medicines listed for it
+    for reason, rows in df['reason'].value_counts().items():
+        for part in reason.split(','):
+            label = ' '.join(part.split()).rstrip('.')
+            key = _normalize(label)
+            # A few rows hold description sentences ("$name is ...", "And do not ...") instead of uses.
+            if key and '$' not in label and '. ' not in label:
+                conditions.setdefault(key, label[:1].upper() + label[1:])
+                condition_rows[key] += rows
+
+    # How common each word is: product names containing it, medicines listed for a condition using it.
+    words = Counter()
+    for name in names['name_norm']:
+        words.update({w for w in name.split() if len(w) >= 3 and w.isalpha()})
+    for key, rows in condition_rows.items():
+        for w in set(key.split()):
+            if len(w) >= 3 and w.isalpha():
+                words[w] += rows
+
+    vocab = sorted(words)
+    by_start = {}   # first letter, and first two letters -> words
+    for w in vocab:
+        by_start.setdefault(w[0], []).append(w)
+        by_start.setdefault(w[:2], []).append(w)
+
+    return {
+        "name_keys": names['name_norm'].tolist(),
+        "names": names['name'].tolist(),
+        "conditions": conditions,
+        "condition_rows": condition_rows,
+        "word_count": words,
+        "vocab": vocab,
+        "vocab_totals": list(itertools.accumulate((words[w] for w in vocab), initial=0)),
+        "by_start": by_start,
+        "cache": {},
+    }
+
+
+def _match_conditions(index, q, limit):
+    """Conditions that start with q, then those with a word starting with q; most listed first."""
+    found = []
+    for key, label in index["conditions"].items():
+        if key.startswith(q):
+            found.append((0, -index["condition_rows"][key], len(key), label))
+        elif len(q) >= 3 and f" {q}" in f" {key}":
+            found.append((1, -index["condition_rows"][key], len(key), label))
+    return [label for *_, label in heapq.nsmallest(limit, found)]
+
+
+def _match_names(index, q, limit):
+    """
+    Product names starting with q, shortest first. Names of the brand typed come first
+    and are not capped; other brands get two entries each so that one does not crowd out the rest.
+    """
+    keys = index["name_keys"]
+    lo, hi = _prefix_slice(keys, q)
+
+    def rank(i):
+        key = keys[i]
+        return (not (key == q or key.startswith(q + ' ')), len(key), key)
+
+    picked, overflow, per_brand = [], [], Counter()
+    for i in heapq.nsmallest(limit * 6, range(lo, hi), key=rank):
+        if rank(i)[0]:
+            brand = keys[i].split(' ', 1)[0]
+            per_brand[brand] += 1
+            if per_brand[brand] > 2:
+                overflow.append(i)
+                continue
+        picked.append(i)
+    return [index["names"][i] for i in (picked + overflow)[:limit]]
+
+
+_LETTERS = 'abcdefghijklmnopqrstuvwxyz'
+
+
+def _one_edit(word):
+    """Every string one deletion, swap of neighbours, replacement or insertion away from `word`."""
+    splits = [(word[:i], word[i:]) for i in range(len(word) + 1)]
+    return ({a + b[1:] for a, b in splits if b}
+            | {a + b[1] + b[0] + b[2:] for a, b in splits if len(b) > 1}
+            | {a + c + b[1:] for a, b in splits if b for c in _LETTERS}
+            | {a + c + b for a, b in splits for c in _LETTERS})
+
+
+def _closest_word(index, word, partial, wide=True):
+    """
+    The most common known word spelt like `word`, or None. When `partial`, `word` may be
+    the first letters of a longer word ("augman" -> "augmentin").
+    A known word one edit away wins ("pian" -> "pain"). Otherwise words sharing the first two
+    letters are compared first: most typos come later in a word, and that list is far shorter
+    than all words with the same first letter. `wide=False` stops there.
+    """
+    counts = index["word_count"]
+    known = [w for w in _one_edit(word) if w in counts and len(w) >= 3]
+    if known:
+        return max(known, key=lambda w: (counts[w], -len(w)))
+    for start in (word[:2], word[0]) if wide else (word[:2],):
+        fix = _closest_in(index, word, partial, index["by_start"].get(start, ()))
+        if fix:
+            return fix
+    return None
+
+
+def _closest_in(index, word, partial, words):
+    n = len(word)
+    candidates = {}   # text compared with `word` -> the words it stands for
+    for w in words:
+        if w.startswith(word):
+            continue   # a completion, not a correction
+        if partial:
+            for size in (n - 1, n, n + 1):
+                if len(w) >= size:
+                    candidates.setdefault(w[:size], []).append(w)
+        elif abs(len(w) - n) <= 2:
+            candidates.setdefault(w, []).append(w)
+
+    score = {}
+    for text in difflib.get_close_matches(word, candidates, n=20, cutoff=_SPELL_CUTOFF):
+        ratio = difflib.SequenceMatcher(None, word, text).ratio()
+        for w in candidates[text]:
+            score[w] = max(score.get(w, 0.0), ratio)
+    if not score:
+        return None
+    # Among nearly equal spellings the more common word wins: "diabetis" -> "diabetes", not "diabetic".
+    best = max(score.values())
+    return max((w for w, s in score.items() if s >= best - 0.1),
+               key=lambda w: (index["word_count"][w], -len(w)))
+
+
+def correct_spelling(query, index=None):
+    """The query with misspelt words fixed, or None when nothing needs fixing."""
+    index = index or _catalog.get("suggest")
+    words = _normalize(query).split()
+    if not index or not words:
+        return None
+    counts, fixed = index["word_count"], list(words)
+    for pos, word in enumerate(words):
+        if len(word) < 4 or not word.isalpha() or word in counts:
+            continue
+        if pos < len(words) - 1:
+            fixed[pos] = _closest_word(index, word, partial=False) or word
+            continue
+        # The last word may still be being typed. When it can still become a real word,
+        # only a much more common spelling replaces it, and those are worth a narrow search only.
+        lo, hi = _prefix_slice(index["vocab"], word)
+        still_possible = index["vocab_totals"][hi] - index["vocab_totals"][lo]
+        fix = _closest_word(index, word, partial=True, wide=not still_possible)
+        if fix and counts[fix] >= _SPELL_DOMINANCE * still_possible:
+            fixed[pos] = fix
+    return ' '.join(fixed) if fixed != words else None
+
+
+def _match_words(index, q, limit):
+    """
+    The query with its last word completed from words found anywhere in names and conditions,
+    most common first. This reaches generic names such as "omeprazole" that start no product name.
+    """
+    head, _, last = q.rpartition(' ')
+    if len(last) < 3:
+        return []
+    counts, vocab = index["word_count"], index["vocab"]
+    lo, hi = _prefix_slice(vocab, last)
+    best = heapq.nsmallest(min(limit, 3), range(lo, hi), key=lambda i: (-counts[vocab[i]], vocab[i]))
+    # Only words that are not rare and more common than what is typed:
+    # "syr" -> "syrup", but "pain" stays "pain".
+    floor = max(3, counts.get(last, 0) + 1)
+    return [f"{head} {vocab[i]}".strip() for i in best if counts[vocab[i]] >= floor]
+
+
+def _completions(index, q, limit):
+    """
+    [(text, kind)]: up to three conditions, then product names, then any other conditions,
+    then completed words to fill the list.
+    """
+    conditions = [(c, "condition") for c in _match_conditions(index, q, limit)]
+    names = [(n, "medicine") for n in _match_names(index, q, limit)]
+    found = conditions[:3] + names + conditions[3:]
+    if len(found) < limit:
+        found += [(w, "term") for w in _match_words(index, q, limit)]
+    return found[:limit]
+
+
+def suggest(query, limit=SUGGEST_LIMIT):
+    """
+    What to offer under the search bar while the user types:
+    {"corrected": fixed query or None, "suggestions": [{"text", "kind", "corrected"}]}.
+    kind is "condition", "medicine", "term" (a completed word) or "correction" (the fixed
+    query itself, when nothing in the data starts with it).
+    """
+    index = _catalog.get("suggest")
+    q = _normalize(query)[:80]
+    if not index or len(q) < 2:
+        return {"corrected": None, "suggestions": []}
+    cache = index["cache"]
+    if (q, limit) not in cache:
+        if len(cache) > 5000:
+            cache.clear()
+        cache[q, limit] = _suggest(index, q, limit)
+    return cache[q, limit]
+
+
+def _suggest(index, q, limit):
+    result = {"corrected": None, "suggestions": []}
+    own = _completions(index, q, limit)
+    fixes = []
+    fixed = correct_spelling(q, index)
+    if fixed:
+        result["corrected"] = fixed
+        # Typing that matches nothing gets the whole list; otherwise the fixes share it.
+        fixes = _completions(index, fixed, limit // 2 if own else limit) or [(fixed, "correction")]
+
+    seen = set()
+    for (text, kind), corrected in [(f, True) for f in fixes] + [(o, False) for o in own]:
+        key = _normalize(text)
+        if key not in seen and len(result["suggestions"]) < limit:
+            seen.add(key)
+            result["suggestions"].append({"text": text, "kind": kind, "corrected": corrected})
+    return result
+
+
 # The dataset has no ingredient column, so anything the model says about what a brand
 # contains is a guess that nobody can check.
 _NO_GUESSING = (
-    "You are NOT given any product's ingredients. Never state or guess the active ingredient, "
-    "drug class or mechanism from a brand name, even if you think you recognise it. Only when "
-    "a generic ingredient name is written out in the product name may you discuss that ingredient."
+    "You have no ingredient list. Never state or guess the active ingredient, drug class or "
+    "mechanism from a brand name, even if you think you recognise it. Only when a generic "
+    "ingredient name is written out in a product's name, or in the description given for it, "
+    "may you discuss that ingredient, and only for that product."
 )
+
+# A few descriptions do say what the product contains.
+_COMPOSITION = re.compile(
+    r"[^.]*\b(?:combination of|contains|composed of|consists of)\b[^.]*\.?", re.IGNORECASE)
+
+
+def _recorded_composition(description):
+    """The sentence of a description that says what the product contains, or ''."""
+    match = _COMPOSITION.search(str(description))
+    return match.group(0).strip() if match else ""
+
+
+def _contents_notice(recorded, unknown, advice):
+    """
+    What the user is told about ingredients, written here rather than left to the model.
+    `recorded` holds (name, sentence) pairs quoted from the data.
+    """
+    if recorded:
+        quotes = " ".join(f"The description of {escape(name)} says: \u201c{escape(sentence)}\u201d"
+                          for name, sentence in recorded)
+        lead = f"<strong>This app has no verified ingredient list.</strong> {quotes}"
+    else:
+        lead = f"<strong>This app's data does not record what {unknown}.</strong>"
+    return f"<p>{lead} {advice}</p>"
+
 
 _ANALYSIS_PROMPT = (
     "You write the overview for a medicine lookup app. Explain the user's search and the "
@@ -299,12 +572,6 @@ _ANALYSIS_PROMPT = (
     "Consult a qualified medical practitioner before taking any medication.</div>\n"
     "Format the response with simple HTML tags (<p>, <strong>, <ul>, <li>)."
 )
-
-_ANALYSIS_NOTICE = (
-    "<p><strong>This app's data does not record what these medicines contain.</strong> "
-    "Check the ingredients on the pack and ask a pharmacist or doctor before taking any of them.</p>"
-)
-
 
 def generate_ai_explanation(query, recommended_meds):
     """
@@ -325,7 +592,12 @@ def generate_ai_explanation(query, recommended_meds):
 
         chain = prompt | llm | StrOutputParser()
         response = chain.invoke({"query": query, "meds_context": meds_context})
-        return _ANALYSIS_NOTICE + sanitize_html(response)
+        recorded = [(med['name'], sentence) for med in recommended_meds
+                    if (sentence := _recorded_composition(med['description']))]
+        notice = _contents_notice(
+            recorded, "these medicines contain",
+            "Check the ingredients on the pack and ask a pharmacist or doctor before taking any of them.")
+        return notice + sanitize_html(response)
     except Exception as e:
         print(f"Error generating AI explanation: {e}")
         return "<p>AI doctor analysis is currently unavailable. Please consult your physician.</p>"
@@ -333,7 +605,7 @@ def generate_ai_explanation(query, recommended_meds):
 
 _SAFETY_PROMPT = (
     "You write safety notes for a medicine lookup app. You are given a product name, the uses "
-    "the app lists for it and an age group.\n"
+    "the app lists for it, an age group and, rarely, what its description says it contains.\n"
     f"1. {_NO_GUESSING}\n"
     "2. Otherwise give general precautions for someone considering a medicine for the listed "
     "uses: who should ask a doctor first, what to tell the pharmacist, and warning signs that "
@@ -347,8 +619,8 @@ _SAFETY_PROMPT = (
 
 def generate_safety_info(medicine_name, df):
     """
-    Safety notes for the pop-up. The dataset records uses but not ingredients, so the
-    notice saying so is written here rather than left to the model.
+    Safety notes for the pop-up. The dataset records uses but has no ingredient column,
+    so the notice about contents is built from the data, not by the model.
     """
     rows = df[df['name_norm'] == _normalize(medicine_name)]
     if rows.empty:
@@ -358,20 +630,22 @@ def generate_safety_info(medicine_name, df):
     name = rows.iloc[0]['name']
     uses = "; ".join(r for r in rows['reason'].unique() if r) or "not recorded"
     age_group = rows.iloc[0]['age_group'] or "not recorded"
-    notice = (
-        f"<p><strong>This app's data does not record what {escape(name)} contains.</strong> "
+    composition = next(filter(None, map(_recorded_composition, rows['description'])), "")
+    notice = _contents_notice(
+        [(name, composition)] if composition else [], f"{escape(name)} contains",
         f"It lists it for: {escape(uses)}. Check the ingredients on the pack and ask a "
-        "pharmacist or doctor before taking it.</p>"
-    )
+        "pharmacist or doctor before taking it.")
 
     try:
         llm = _chat_model(0.1)
         prompt = ChatPromptTemplate.from_messages([
             ("system", _SAFETY_PROMPT),
-            ("user", "Product name: {name}\nListed uses: {uses}\nAge group: {age_group}"),
+            ("user", "Product name: {name}\nListed uses: {uses}\nAge group: {age_group}{contents}"),
         ])
         chain = prompt | llm | StrOutputParser()
-        details = chain.invoke({"name": name, "uses": uses, "age_group": age_group})
+        contents = f"\nIts description says: {composition}" if composition else ""
+        details = chain.invoke({"name": name, "uses": uses, "age_group": age_group,
+                                "contents": contents})
         return notice + sanitize_html(details)
     except Exception as e:
         print(f"Error generating safety info: {e}")

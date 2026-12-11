@@ -90,7 +90,8 @@
         {% if current_user.is_authenticated %}
             <form class="hp-search" action="{{ url_for('recommender_page') }}" method="get" role="search">
                 <input type="text" name="query" required aria-label="Medicine name or symptom"
-                       placeholder="Try &quot;Dolo 650&quot; or &quot;fever&quot;">
+                       placeholder="Try &quot;Dolo 650&quot; or &quot;fever&quot;"
+                       data-suggest="{{ url_for('suggest_api') }}">
                 <button type="submit"><i class="fas fa-search" aria-hidden="true"></i> Search</button>
             </form>
         {% else %}
