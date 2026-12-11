@@ -19,7 +19,7 @@
             <div style="background: #ecf0f1; padding: 15px; border-bottom: 1px solid #eee; position: relative;">
                 <h3 style="margin: 0; color: #2c3e50; font-size: 1.1em; padding-right: 30px;">{{ med.name }}</h3>
                 <div style="margin-top: 5px; margin-bottom: 5px; display: flex; gap: 5px; align-items: center; flex-wrap: wrap;">
-                    <span style="background-color: #f39c12; color: white; padding: 2px 6px; border-radius: 4px; font-size: 0.75em; font-weight: bold;">Match: {{ med.Match_Score }}%</span>
+                    <span style="background-color: #f39c12; color: white; padding: 2px 6px; border-radius: 4px; font-size: 0.75em; font-weight: bold;">{{ med.Match_Label }}</span>
                     <button class="get-info-btn" data-medicine="{{ med.name }}" style="background-color: #3498db; color: white; border: none; padding: 2px 6px; border-radius: 4px; font-size: 0.75em; font-weight: bold; cursor: pointer;"><i class="fas fa-shield-alt"></i> Safety Info</button>
                 </div>
                 <span style="font-size: 0.8em; color: #e67e22; font-weight: bold;">{{ med.age_group }}</span>

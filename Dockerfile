@@ -39,9 +39,9 @@ RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTr
 # Copy the rest of the application files with user ownership
 COPY --chown=user:user . .
 
-# Seed users.json to /data. (In case persistent storage isn't mounted yet or is empty)
-# Since we are user 'user', we can write to /data because we chowned it earlier.
-RUN cp users.json /data/users.json
+# Build the medicine search index into the image. Fails the build if the dataset
+# is missing or is still a Git LFS pointer.
+RUN python train_model.py
 
 # Expose the application port
 EXPOSE 7860

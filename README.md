@@ -62,7 +62,7 @@ To democratize access to pharmaceutical information and empower individuals to m
 
 ### ✅ Solution
 
-AIOPharmacy leverages **Sentence Transformer** and **Maximal Marginal Relevance (MMR) algorithms** to create an intelligent recommendation engine that:
+AIOPharmacy leverages **Sentence Transformers** and **brand-name matching** to create an intelligent recommendation engine that:
 - Matches symptoms to appropriate medications with high accuracy
 - Provides comprehensive medicine information and alternatives
 - Delivers instant results through an intuitive interface
@@ -253,7 +253,7 @@ flowchart TD
     PREPROCESS --> VECTORIZE[Sentence Transformers<br/>Convert text to numerical vector]
     
     subgraph "Machine Learning Core"
-        VECTORIZE --> SIMILARITY[MMR Similarity Calculation<br/>Compare with all relevant medicines]
+        VECTORIZE --> SIMILARITY[Cosine Similarity<br/>Compare with every medicine description]
     end
     
     SIMILARITY --> CHECK{Results<br/>Found?}
@@ -344,11 +344,11 @@ graph TD
     E{STEP 5: Cosine Similarity}
     E1["Sc(A,B) = (A ⋅ B) / (||A|| ||B||)"]
 
-    F{STEP 6: MMR Reranking}
-    F1["MMR = λ(Sim1) - (1-λ)(max Sim2)"]
+    F{STEP 6: Confidence Threshold}
+    F1["Drop results below MIN_SIMILARITY"]
 
     G[STEP 7: Ranking & Data Fetching]
-    H[STEP 8: Display Diverse Results]
+    H[STEP 8: Display Results]
 
     %% Connections with Colored Arrows
     A -->|Validate| B
@@ -361,7 +361,7 @@ graph TD
         E --> E1
     end
 
-    E -->|Diversify| F
+    E -->|Filter| F
     
     subgraph Diversity_Logic [ ]
         direction TB
@@ -451,41 +451,30 @@ AIOPharmacy/
     └── final_medicine_dataset_with_age_group.csv
 ```
 
-#### 5️⃣ **Train the Machine Learning Model**
+#### 5️⃣ **Build the Search Index**
 
 ```bash
+git lfs pull
 python train_model.py
 ```
 
-**Expected Output:**
-```
---- Starting Model Training ---
-Step 1/4: Loading and preprocessing data...
-Data loaded successfully.
-Step 2/4: Training the NLP model (TfidfVectorizer)...
-NLP model trained.
-Step 3/4: Saving the vectorizer to tfidf_vectorizer.pkl...
-Vectorizer saved.
-Step 4/4: Saving the TF-IDF matrix to tfidf_matrix.npz and data to processed_data.pkl...
-Matrix and data saved.
-
---- Training Complete! ---
-```
+This indexes one entry per distinct medicine description, which covers every row
+in the dataset. `app.py` also builds it automatically if it is missing or out of date.
 
 #### 6️⃣ **Configure Application**
 
-Update security settings in `app.py`:
+Set these as environment variables (a local `.env` file, or Space Secrets):
 
-```python
-app.secret_key = 'your_unique_secret_key_here'
-```
+| Variable | Purpose |
+| --- | --- |
+| `SECRET_KEY` | Signs login cookies. Required to stay logged in across restarts. |
+| `GEMINI_API_KEY` | AI explanations and safety information. |
+| `HF_TOKEN`, `DATASET_ID` | Optional. Persist accounts to a **private** HF Dataset. Sync is refused if the dataset is public. |
 
-Update EmailJS credentials in `templates/contact.html`:
+Generate a secret key with:
 
-```javascript
-emailjs.init("YOUR_EMAILJS_USER_ID");
-const serviceID = 'YOUR_SERVICE_ID';
-const templateID = 'YOUR_TEMPLATE_ID';
+```bash
+python -c "import secrets; print(secrets.token_hex(32))"
 ```
 
 #### 7️⃣ **Run the Application**
@@ -550,9 +539,10 @@ python train_model.py
 ```
 
 #### **Adjusting Similarity Threshold**
-Edit `recommender.py`:
+Edit `recommender.py`. These are absolute cosine similarities:
 ```python
-SIMILARITY_THRESHOLD = 0.1  # Increase for stricter matching
+MIN_SIMILARITY = 0.50     # below this, no result is shown
+STRONG_SIMILARITY = 0.65  # "Strong match" instead of "Possible match"
 ```
 
 #### **Customizing UI**
@@ -609,7 +599,8 @@ AIOPharmacy/
 │
 ├── 📄 app.py                           # Main Flask application
 ├── 📄 recommender.py                   # ML recommendation engine
-├── 📄 train_model.py                   # Model training script
+├── 📄 train_model.py                   # Search index builder
+├── 📄 user_store.py                    # Account storage and sync
 ├── 📄 requirements.txt                 # Python dependencies
 ├── 📄 README.md                        # Project documentation
 ├── 📄 LICENSE                          # MIT License
@@ -631,10 +622,9 @@ AIOPharmacy/
 │   ├── medicines_showcase.html         # Public preview
 │   └── contact.html                    # Contact form
 │
-├── 📁 Model Files/ (Generated)
-│   ├── tfidf_vectorizer.pkl           # Trained vectorizer
-│   ├── tfidf_matrix.npz               # TF-IDF matrix
-│   └── processed_data.pkl             # Processed dataset
+├── 📁 chroma_db/ (Generated)           # Search index
+│
+├── 📁 tests/                           # python -m unittest discover tests
 │
 └── 📄 users.json (Generated)          # User data storage
 ```
@@ -730,95 +720,14 @@ $$
 
 ---
 
-### **Diversification: Maximal Marginal Relevance (MMR)**
-Standard similarity searches often result in redundancy (e.g., showing 10 different brands of Paracetamol). We solve this by implementing the **MMR Algorithm**, which re-ranks results to balance relevance with diversity.
+### **How a Query Is Matched**
 
-**The MMR Formula:**
+1. **Brand name**: if the query is the start of a medicine name, those medicines are returned.
+2. **Meaning**: otherwise the query is compared with each distinct medicine description by cosine similarity. Results below `MIN_SIMILARITY` are discarded.
+3. **Typos**: if nothing matches, a close brand-name spelling is tried.
+4. **No match**: if none of these succeed, the app says so instead of guessing.
 
-$$
-MMR = \arg \max_{D_i \in R \setminus S} \left[ \lambda \cdot \text{Sim}(D_i, Q) - (1 - \lambda) \cdot \max_{D_j \in S} \text{Sim}(D_i, D_j) \right]
-$$
-
-* **Relevance ($\lambda$):** How well the medicine ($D_i$) matches the query ($Q$).
-* **Diversity ($1-\lambda$):** How different the medicine is from those already selected ($S$).
-* **Balance:** We set $\lambda = 0.5$ to ensure users receive a diverse list of treatments (e.g., an analgesic, an anti-inflammatory, and a combination drug) rather than repetitive brands.
-
-
-
----
-
-### **Implementation Details**
-
-#### **1. Data Preprocessing**
-```python
-from sentence_transformers import SentenceTransformer
-
-# Create semantic "soup" by combining relevant metadata
-df['soup'] = df['name'] + ' ' + df['description'] + ' ' + df['reason']
-
-# Initialize the Transformer model
-model = SentenceTransformer('all-MiniLM-L6-v2')
-
-# Generate dense embeddings for the entire database
-medicine_embeddings = model.encode(df['soup'].tolist(), show_progress_bar=True)
-
-```
-
-#### **2. Recommendation Process (MMR Function)**
-
-```python
-import numpy as np
-from sklearn.metrics.pairwise import cosine_similarity
-
-def apply_mmr(query_embedding, document_embeddings, lambda_param=0.5, top_k=10):
-    """
-    Calculates Maximal Marginal Relevance for diverse medicine recommendation.
-    """
-    # 1. Calculate cosine similarity between query and all docs
-    query_sims = cosine_similarity(query_embedding, document_embeddings)[0]
-    
-    selected_indices = []
-    remaining_indices = list(range(len(document_embeddings)))
-    
-    # 2. Start with the single most relevant document
-    first_idx = np.argmax(query_sims)
-    selected_indices.append(first_idx)
-    remaining_indices.remove(first_idx)
-    
-    # 3. Iteratively select the next best candidate that maximizes MMR
-    while len(selected_indices) < top_k:
-        mmr_scores = []
-        for i in remaining_indices:
-            # Relevance term
-            relevance = query_sims[i]
-            
-            # Diversity term: Max similarity to any already-selected item
-            redundancy = max([cosine_similarity([document_embeddings[i]], 
-                             [document_embeddings[j]])[0][0] for j in selected_indices])
-            
-            # Combined MMR Score
-            score = lambda_param * relevance - (1 - lambda_param) * redundancy
-            mmr_scores.append((i, score))
-        
-        # Select item with highest MMR score
-        next_best = max(mmr_scores, key=lambda x: x[1])[0]
-        selected_indices.append(next_best)
-        remaining_indices.remove(next_best)
-        
-    return selected_indices
-
-```
-
----
-
-### **Why Sentence Transformers + MMR?**
-
-| Feature | Traditional TF-IDF | AIOPharmacy (Transformer + MMR) |
-| --- | --- | --- |
-| **Logic** | Exact Word Overlap | Semantic Intent & Meaning |
-| **Variety** | Redundant (Shows same salt) | Diverse (Shows different salts/classes) |
-| **Context** | Fails on "feeling hot" | Maps "feeling hot" to "fever" |
-| **Search Type** | Keyword-based | Context-aware Semantic Search |
+For variety, results take one brand from each matching description before taking a second.
 
 ---
 ### **Deployment Architecture**

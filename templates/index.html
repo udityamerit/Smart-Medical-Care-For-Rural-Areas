@@ -262,7 +262,7 @@
         <div style="margin-bottom: 10px;">
             <div
                 style="background-color: #f39c12; color: white; display: inline-block; padding: 5px 10px; border-radius: 5px; font-weight: bold; font-size: 0.9em; margin-right: 10px;">
-                Match Accuracy: {{ recommendation['Match_Score'] }}%
+                {{ recommendation['Match_Label'] }}
             </div>
             <button class="get-info-btn" data-medicine="{{ recommendation['name'] }}" style="background-color: #3498db; color: white; border: none; padding: 5px 10px; border-radius: 5px; cursor: pointer; font-weight: bold; font-size: 0.9em; transition: background 0.3s;"><i class="fas fa-shield-alt"></i> Important Safety Warnings</button>
         </div>
@@ -317,7 +317,7 @@
                 <div style="margin-bottom: 8px;">
                     <div
                         style="background-color: #f39c12; color: white; display: inline-block; padding: 3px 8px; border-radius: 4px; font-size: 0.85em; font-weight: bold; margin-bottom: 5px; margin-right: 5px;">
-                        Match Accuracy: {{ row['Match_Score'] }}%
+                        {{ row['Match_Label'] }}
                     </div>
                     <button class="get-info-btn" data-medicine="{{ row['name'] }}" style="background-color: #3498db; color: white; border: none; padding: 3px 8px; border-radius: 4px; cursor: pointer; font-weight: bold; font-size: 0.85em;"><i class="fas fa-shield-alt"></i> Safety</button>
                 </div>

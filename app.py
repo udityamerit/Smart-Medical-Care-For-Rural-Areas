@@ -1,11 +1,5 @@
 import os
-import hashlib
 import secrets
-import shutil
-import threading
-import time
-import uuid
-import tempfile
 from datetime import timedelta
 os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
@@ -26,7 +20,8 @@ from flask import Flask, render_template, request, redirect, url_for, flash, jso
 from werkzeug.security import generate_password_hash, check_password_hash
 from flask_cors import CORS
 from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
-from recommender import load_model_components, get_recommendations, get_substitutes, get_contextual_recommendations, get_root_cause_match, get_previous_search_recommendations
+from recommender import load_model_components, get_recommendations, get_substitutes, get_contextual_recommendations, get_previous_search_recommendations, sanitize_html
+from user_store import UserStore, HFDatasetRemote
 import pandas as pd
 import plotly.express as px
 import json
@@ -42,28 +37,16 @@ app = Flask(__name__)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1)
 
 # ---------------------------------------------------------------
-# SECRET KEY — stable across restarts so existing cookies stay valid.
-#
-# PRIORITY ORDER:
-#   1. SECRET_KEY env variable (set as HF Space Secret — most secure)
-#   2. Stable HMAC key derived from SPACE_ID (survives restarts on same Space)
-#   3. Random per-session key (local dev only — users log out on restart)
-#
-# WHY THIS MATTERS: If the key changes every restart, all session cookies
-# become invalid → every user is instantly logged out on every reboot.
+# SECRET KEY — set SECRET_KEY as a Space Secret to keep users logged in
+# across restarts. There is deliberately no derived fallback: anything
+# computable from public values would let anyone forge session cookies.
 # ---------------------------------------------------------------
 _space_id = os.environ.get('SPACE_ID', '')
-if os.environ.get('SECRET_KEY'):
-    # Best: explicit secret set by admin
-    app.secret_key = os.environ['SECRET_KEY']
-elif _space_id:
-    # Good: deterministic key derived from Space ID — survives container restarts
-    app.secret_key = hashlib.sha256(
-        f"aiopharmacy-stable-secret-v2-{_space_id}".encode()
-    ).hexdigest()
-else:
-    # Fallback for local dev: random per-session (users log out on restart, acceptable locally)
+app.secret_key = os.environ.get('SECRET_KEY')
+if not app.secret_key:
     app.secret_key = secrets.token_hex(32)
+    print('[AIOPharmacy] WARNING: SECRET_KEY is not set. Using a random key, '
+          'so everyone is logged out on each restart.')
 
 # ---------------------------------------------------------------
 # SESSION ISOLATION — every browser gets its own signed cookie.
@@ -97,262 +80,25 @@ login_manager.login_message = 'Please log in to access AIOPharmacy.'
 login_manager.login_message_category = 'info'
 
 # ---------------------------------------------------------------
-# PERSISTENT USER STORAGE  
-#
-# Storage architecture (in priority order):
-#
-# 1. HF DATASET REPO (primary, fully persistent)
-#    Push/pull to a DATASET repo (repo_type='dataset').
-#    CRITICAL: Dataset pushes do NOT trigger Space rebuilds!
-#    This is the only safe way to persist data across HF restarts.
-#    Requires: HF_TOKEN + DATASET_ID env vars.
-#
-# 2. LOCAL FILE CACHE (secondary, fast reads)
-#    /data on HF paid tier, or ./ locally.
-#    Acts as a write-through cache — fast reads, synced to dataset on write.
-#
-# WHY NOT SPACE GIT REPO:
-#    Pushing to the Space repo triggers a full container rebuild + restart.
-#    This was the original bug causing everyone to be logged out.
+# USER STORAGE — see user_store.py. Set HF_TOKEN + DATASET_ID (a PRIVATE
+# dataset) to keep accounts across restarts.
 # ---------------------------------------------------------------
-_HF_TOKEN  = os.environ.get('HF_TOKEN', '')
-_DATASET_ID = os.environ.get('DATASET_ID', '')   # e.g. "udityanarayan/aiopharmacy-data"
+_HF_TOKEN   = os.environ.get('HF_TOKEN', '')
+_DATASET_ID = os.environ.get('DATASET_ID', '')   # e.g. "username/aiopharmacy-data"
 # Use /data if it exists and is writable, otherwise fall back to local directory
-_DATA_DIR  = '/data' if os.path.isdir('/data') and os.access('/data', os.W_OK) else '.'
-USERS_FILE = os.path.join(_DATA_DIR, 'users.json')
+_DATA_DIR   = '/data' if os.path.isdir('/data') and os.access('/data', os.W_OK) else '.'
 
-# Debounce: track last dataset push to avoid flooding API on search-history writes
-_last_dataset_sync: float = 0.0
-_DATASET_SYNC_MIN_INTERVAL = 30.0   # seconds between dataset pushes
+users = UserStore(
+    os.path.join(_DATA_DIR, 'users.json'),
+    remote=HFDatasetRemote(_DATASET_ID, _HF_TOKEN) if _HF_TOKEN and _DATASET_ID else None,
+)
+users.start()
 
-def _sync_users_from_dataset() -> None:
-    """Download users.json from HF Dataset on startup. Thread-safe startup call."""
-    if not (_HF_TOKEN and _DATASET_ID):
-        print('[AIOPharmacy] No DATASET_ID/HF_TOKEN — skipping dataset sync (local mode)')
-        return
-    try:
-        from huggingface_hub import hf_hub_download
-        downloaded = hf_hub_download(
-            repo_id=_DATASET_ID,
-            filename='users.json',
-            repo_type='dataset',   # dataset push — NO Space rebuild triggered
-            token=_HF_TOKEN,
-            force_download=True    # always pull latest on startup
-        )
-        shutil.copy(downloaded, USERS_FILE)
-        print(f'[AIOPharmacy] Synced users.json from dataset {_DATASET_ID}')
-    except Exception as e:
-        print(f'[AIOPharmacy] Dataset sync on startup failed (using local): {e}')
-
-def _sync_users_to_dataset(important: bool = False) -> None:
-    """
-    Push users.json to HF Dataset (does NOT trigger Space rebuilds).
-    For unimportant writes (e.g. search history), debounces to once per 30s.
-    For important writes (e.g. new account, password change), always syncs immediately.
-    """
-    global _last_dataset_sync
-    if not (_HF_TOKEN and _DATASET_ID and os.path.exists(USERS_FILE)):
-        return
-    now = time.time()
-    if not important and (now - _last_dataset_sync) < _DATASET_SYNC_MIN_INTERVAL:
-        return   # debounced — skip this write
-    _last_dataset_sync = now
-    try:
-        from huggingface_hub import HfApi
-        HfApi().upload_file(
-            path_or_fileobj=USERS_FILE,
-            path_in_repo='users.json',
-            repo_id=_DATASET_ID,
-            repo_type='dataset',   # CRITICAL: dataset, not space — no rebuild!
-            token=_HF_TOKEN,
-            commit_message='AIOPharmacy: user DB update'
-        )
-        print(f'[AIOPharmacy] Synced users.json to dataset {_DATASET_ID}')
-    except Exception as e:
-        print(f'[AIOPharmacy] Warning: could not sync users to dataset: {e}')
-
-# On first boot, if local cache is empty, seed from bundled users.json
-_BUNDLED_USERS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'users.json')
-if not os.path.exists(USERS_FILE) and os.path.exists(_BUNDLED_USERS) and _DATA_DIR != '.':
-    try:
-        shutil.copy(_BUNDLED_USERS, USERS_FILE)
-        print(f'[AIOPharmacy] Seeded {USERS_FILE} from bundled users.json')
-    except Exception as _e:
-        print(f'[AIOPharmacy] Could not seed users.json: {_e}')
-
-# Pull latest user DB from dataset (important: runs before any request)
-_sync_users_from_dataset()
-print(f'[AIOPharmacy] User database path: {USERS_FILE}')
-
-class User(UserMixin):
-    def __init__(self, id, username, password_hash, search_history=None):
-        self.id = id
-        self.username = username
-        self.password_hash = password_hash
-        self.search_history = search_history if search_history is not None else []
-
-# ---------------------------------------------------------------
-# THREAD-SAFE USER STORAGE
-# A single RLock serialises ALL reads and writes to users.json.
-# This prevents race conditions when multiple users act at once.
-# ---------------------------------------------------------------
-_users_lock = threading.RLock()
-
-def _is_plain_text_password(value: str) -> bool:
-    """Detect plain-text password (not a werkzeug hash)."""
-    return not value.startswith(('pbkdf2:', 'scrypt:', 'bcrypt:', '$2b$'))
-
-def _load_users_unsafe() -> dict:
-    """Load users from disk. MUST be called while holding _users_lock."""
-    if not os.path.exists(USERS_FILE):
-        return {}
-    try:
-        with open(USERS_FILE, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        users_dict = {}
-        migrated = False
-
-        # --- Migration: integer keys (old format) → UUID keys ---
-        # Old accounts had sequential integer keys like "1", "2".
-        # These must be upgraded to UUIDs so Flask-Login can reliably
-        # look them up across worker processes.
-        old_int_keys = [k for k in data if k.isdigit()]
-        for old_key in old_int_keys:
-            new_key = str(uuid.uuid4())
-            data[new_key] = data.pop(old_key)
-            migrated = True
-            print(f'Migrated user key {old_key!r} → {new_key!r}')
-
-        for uid, d in data.items():
-            stored = d.get('password', '')
-            if _is_plain_text_password(stored):
-                stored = generate_password_hash(stored)
-                data[uid]['password'] = stored
-                migrated = True
-            users_dict[uid] = User(uid, d['username'], stored, d.get('search_history', []))
-        if migrated:
-            _write_users_unsafe(users_dict)
-            print('User database migration complete (keys/passwords updated).')
-        return users_dict
-    except (json.JSONDecodeError, Exception) as e:
-        print(f'Error loading users: {e}')
-        return {}
-
-def _write_users_unsafe(users_dict: dict) -> None:
-    """
-    Atomic write: serialise to a temp file then os.replace() so a crash
-    mid-write can NEVER leave users.json in a corrupted state.
-    Writes to the persistent /data directory on HF Spaces.
-    MUST be called while holding _users_lock.
-    """
-    payload = {
-        uid: {
-            'username': u.username,
-            'password': u.password_hash,
-            'search_history': u.search_history
-        }
-        for uid, u in users_dict.items()
-    }
-    dir_ = os.path.dirname(os.path.abspath(USERS_FILE)) or '.'
-    # Ensure directory exists (important for /data on first boot)
-    os.makedirs(dir_, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=dir_, suffix='.tmp')
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            json.dump(payload, f, indent=4)
-        os.replace(tmp_path, USERS_FILE)   # atomic on POSIX and Windows
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-    # Persist to HF Dataset in a non-blocking background thread.
-    # important=True so new writes (registration, password change) sync immediately.
-    threading.Thread(
-        target=_sync_users_to_dataset,
-        kwargs={'important': True},
-        daemon=True
-    ).start()
-
-# ---- Public thread-safe helpers (use these everywhere in routes) ----
-
-def get_user_by_id(user_id: str):
-    """Return a User or None. Safe for concurrent calls."""
-    with _users_lock:
-        return _load_users_unsafe().get(user_id)
-
-def get_user_by_username(username: str):
-    """Return a User or None. Safe for concurrent calls."""
-    with _users_lock:
-        users = _load_users_unsafe()
-        return next((u for u in users.values() if u.username == username), None)
-
-def create_user(username: str, password: str):
-    """
-    Atomically create a new user.
-    Returns (User, None) on success or (None, error_message) on failure.
-    UUID-based IDs eliminate the len()+1 race condition.
-    """
-    with _users_lock:
-        users = _load_users_unsafe()
-        if any(u.username == username for u in users.values()):
-            return None, 'Username already exists. Please choose another.'
-        new_id = str(uuid.uuid4())
-        new_user = User(new_id, username, generate_password_hash(password))
-        users[new_id] = new_user
-        _write_users_unsafe(users)
-        return new_user, None
-
-def update_user_password(user_id: str, new_password: str) -> bool:
-    """Hash and save a new password for a single user. Thread-safe."""
-    with _users_lock:
-        users = _load_users_unsafe()
-        if user_id not in users:
-            return False
-        users[user_id].password_hash = generate_password_hash(new_password)
-        _write_users_unsafe(users)
-        return True
-
-def update_user_history(user_id: str, history: list) -> bool:
-    """
-    Persist updated search history for a single user. Thread-safe.
-    Uses a debounced (non-important) dataset sync so search queries
-    don't flood the HF Dataset API — syncs at most once per 30 seconds.
-    """
-    with _users_lock:
-        users = _load_users_unsafe()
-        if user_id not in users:
-            return False
-        users[user_id].search_history = history
-        # Write locally (fast) but use debounced dataset sync
-        payload = {
-            uid: {
-                'username': u.username,
-                'password': u.password_hash,
-                'search_history': u.search_history
-            }
-            for uid, u in users.items()
-        }
-        dir_ = os.path.dirname(os.path.abspath(USERS_FILE)) or '.'
-        os.makedirs(dir_, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(dir=dir_, suffix='.tmp')
-        try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                json.dump(payload, f, indent=4)
-            os.replace(tmp_path, USERS_FILE)
-        except Exception:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        # Debounced background sync — not critical, history loss on restart is acceptable
-        threading.Thread(
-            target=_sync_users_to_dataset,
-            kwargs={'important': False},
-            daemon=True
-        ).start()
-        return True
+get_user_by_id = users.get_by_id
+get_user_by_username = users.get_by_username
+create_user = users.create
+update_user_password = users.set_password
+update_user_history = users.set_history
 
 @login_manager.user_loader
 def load_user(user_id):
@@ -370,8 +116,7 @@ def make_session_permanent():
     session.permanent = True
 
 # --- Load Model Components ---
-DATAFRAME_FILE = 'processed_data.pkl'
-embeddings, vector_store, df = load_model_components(DATAFRAME_FILE)
+embeddings, vector_store, df = load_model_components()
 
 
 # --- Haversine Distance Formula ---
@@ -843,7 +588,7 @@ def get_medicine_info():
         chain = prompt | llm | StrOutputParser()
         info_html = chain.invoke({"medicine_name": medicine_name})
         
-        return jsonify({"info": info_html})
+        return jsonify({"info": sanitize_html(info_html)})
         
     except Exception as e:
         print(f"Error fetching medicine info: {e}")
